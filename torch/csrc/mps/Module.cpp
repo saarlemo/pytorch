@@ -11,6 +11,7 @@
 #include <torch/csrc/utils/python_numbers.h>
 #include <torch/csrc/utils/python_strings.h>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #ifdef USE_MPS
@@ -19,6 +20,9 @@
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/mps/MPSSleep.h>
 #include <ATen/native/mps/MetalShaderLibrary.h>
+#include <ATen/native/mps/MetalTexture.h>
+#include <c10/util/ScopeExit.h>
+#include <c10/util/accumulate.h>
 #include <torch/csrc/mps/Stream.h>
 #endif
 
@@ -500,6 +504,81 @@ struct OptionalArgCaster {
 void initModule(PyObject* module) {
   using namespace at::native::mps;
   auto m = py::handle(module).cast<py::module>();
+  using SamplerBindings =
+      std::unordered_map<unsigned, std::shared_ptr<MetalSampler>>;
+  py::class_<MetalSampler, std::shared_ptr<MetalSampler>>(m, "_mps_Sampler")
+      .def(py::init<
+           const std::string&,
+           const std::array<std::string, 3>&,
+           bool>());
+  using TextureBindings =
+      std::unordered_map<unsigned, std::shared_ptr<MetalTexture>>;
+  py::class_<MetalTexture, std::shared_ptr<MetalTexture>>(m, "_mps_Texture")
+      .def(py::init<const at::Tensor&, int>())
+      .def(py::init<const at::Tensor&, bool, bool, int>())
+      .def_property_readonly("channels", &MetalTexture::channels)
+      .def_property_readonly("is_view", &MetalTexture::isView)
+      .def_property_readonly(
+          "usage",
+          [](const MetalTexture& self) {
+            return py::tuple(py::cast(self.usage()));
+          })
+      .def_property_readonly(
+          "device", [](const MetalTexture&) { return at::Device(at::kMPS, 0); })
+      .def_property_readonly(
+          "nbytes",
+          [](const MetalTexture& self) {
+            return c10::multiply_integers(self.sizes()) *
+                c10::elementSize(self.scalarType());
+          })
+      .def(py::init([](const std::vector<int64_t>& shape,
+                       at::ScalarType dtype,
+                       bool readable,
+                       bool writable,
+                       int channels) {
+        return std::make_shared<MetalTexture>(
+            shape, dtype, readable, writable, channels);
+      }))
+      .def_property_readonly(
+          "shape",
+          [](const MetalTexture& self) {
+            return py::tuple(py::cast(self.sizes().vec()));
+          })
+      .def_property_readonly("dtype", &MetalTexture::scalarType)
+      .def(
+          "copy_",
+          [](MetalTexture& self, const at::Tensor& source) -> MetalTexture& {
+            self.copyFrom(source);
+            return self;
+          },
+          py::arg("source"),
+          py::pos_only(),
+          py::return_value_policy::reference_internal,
+          "Copy a matching contiguous MPS tensor into this owned texture and return self.")
+      .def(
+          "copy_to_",
+          [](const MetalTexture& self, const at::Tensor& dst) {
+            TORCH_CHECK(
+                !dst.requires_grad(),
+                "Texture destination must not require gradients");
+            TORCH_CHECK(
+                !dst.is_inference() || c10::InferenceMode::is_enabled(),
+                "Inplace update to inference tensor outside InferenceMode is not allowed");
+            self.copyTo(dst);
+            dst.unsafeGetTensorImpl()->bump_version();
+          },
+          py::arg("destination"),
+          py::pos_only(),
+          "Overwrite a matching contiguous MPS tensor on the current stream. Return None.")
+      .def(
+          "to_tensor",
+          [](const MetalTexture& self) {
+            auto result = at::empty(
+                self.sizes(), at::device(at::kMPS).dtype(self.scalarType()));
+            self.copyTo(result);
+            return result;
+          },
+          "Return a new contiguous MPS tensor containing a copy of this texture.");
   py::class_<
       DynamicMetalShaderLibrary,
       std::shared_ptr<DynamicMetalShaderLibrary>>(m, "_mps_ShaderLibrary")
@@ -520,7 +599,43 @@ void initModule(PyObject* module) {
              const py::object& py_threads,
              const py::object& py_group_size,
              const py::object& arg_casts,
-             const py::object& error_buf_idx) {
+             const py::object& error_buf_idx,
+             const TextureBindings& textures,
+             const SamplerBindings& samplers) {
+            unsigned sampler_mask = 0;
+            for (const auto& [idx, sampler] : samplers) {
+              TORCH_CHECK_VALUE(
+                  idx < 16, "Metal sampler index must be below 16");
+              TORCH_CHECK_VALUE(sampler, "Expected a sampler at index ", idx);
+              sampler_mask |= 1u << idx;
+            }
+            self.validateSamplers(sampler_mask);
+            std::unordered_map<const MetalTexture*, bool> seen;
+            for (const auto& [idx, texture] : textures) {
+              TORCH_CHECK_VALUE(
+                  idx < 128, "Metal texture index must be below 128");
+              TORCH_CHECK_VALUE(texture, "Expected a texture at index ", idx);
+              const bool writes = self.validateTexture(idx, *texture);
+              if (textures.size() > 1) {
+                auto [it, inserted] = seen.emplace(texture.get(), writes);
+                TORCH_CHECK_VALUE(
+                    inserted || (!writes && !it->second),
+                    "A texture written by the shader cannot occupy multiple slots in one dispatch");
+              }
+              if (texture->isView()) {
+                for (auto i : c10::irange(args.size())) {
+                  if (self.writesBuffer(i) &&
+                      THPVariable_Check(args[i].ptr())) {
+                    TORCH_CHECK_VALUE(
+                        !texture->overlaps(THPVariable_Unpack(args[i].ptr())),
+                        "Texture view at index ",
+                        idx,
+                        " overlaps writable buffer ",
+                        i);
+                  }
+                }
+              }
+            }
             auto threads = optional_vec_from_pyobject(py_threads);
             auto group_size = optional_vec_from_pyobject(py_group_size);
             OptionalArgCaster caster(arg_casts);
@@ -548,6 +663,21 @@ void initModule(PyObject* module) {
               TORCH_CHECK(
                   !group_size.has_value() ||
                   threads->size() == group_size->size());
+              // The stream reuses its encoder across kernel calls.
+              auto clear_bindings = c10::make_scope_exit([&] {
+                for (const auto& entry : samplers) {
+                  self.setSampler(entry.first, nullptr);
+                }
+                for (const auto& entry : textures) {
+                  self.setTexture(entry.first, nullptr);
+                }
+              });
+              for (const auto& [idx, texture] : textures) {
+                self.setTexture(idx, texture.get());
+              }
+              for (const auto& [idx, sampler] : samplers) {
+                self.setSampler(idx, sampler.get());
+              }
               if (threads->size() == 1) {
                 if (group_size.has_value()) {
                   self.dispatch(threads->at(0), group_size->at(0));
@@ -575,12 +705,18 @@ void initModule(PyObject* module) {
                 }
               }
             });
+            // Recording an event may synchronize on the stream queue.
+            for (const auto& entry : textures) {
+              entry.second->recordStream();
+            }
           },
           py::kw_only(),
           py::arg("threads") = py::none(),
           py::arg("group_size") = py::none(),
           py::arg("arg_casts") = py::none(),
-          py::arg("error_buf_idx") = py::none())
+          py::arg("error_buf_idx") = py::none(),
+          py::arg("textures") = py::dict(),
+          py::arg("samplers") = py::dict())
       .def_property_readonly(
           "max_threads_per_threadgroup",
           &MetalKernelFunction::getMaxThreadsPerThreadgroup)

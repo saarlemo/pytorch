@@ -190,7 +190,7 @@ struct HeapBlock {
     return options;
   }
 
-  static HeapBlock* createHeapBlock(AllocParams& params, id<MTLDevice> device, uint32_t usage) {
+  static HeapBlock* createHeapBlock(AllocParams& params, id<MTLDevice> device, uint32_t usage, size_t headroom) {
     HeapBlock* heapBlock = nullptr;
     const size_t size = params.size();
     MTLHeapDescriptor* d = [MTLHeapDescriptor new];
@@ -208,6 +208,10 @@ struct HeapBlock {
         case HeapTier::OVERSIZE:
           d.size = kRoundLarge * ((size + kRoundLarge - 1) / kRoundLarge);
           break;
+      }
+      // Near the high watermark, allocate just the requested block instead of a full caching heap.
+      if (d.size > headroom) {
+        d.size = size;
       }
       d.storageMode = (usage & UsageFlags::SHARED) ? MTLStorageModeShared : MTLStorageModePrivate;
       d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
@@ -319,6 +323,7 @@ class MPSHeapAllocatorImpl {
   }
   // interface exposed to at::Allocator
   id<MTLBuffer> malloc(size_t size, uint32_t usage);
+  id<MTLTexture> newTexture(MTLTextureDescriptor* descriptor);
   // same as malloc(), but for memory the CPU accesses immediately: never
   // reuses a cached buffer still retained by in-flight GPU work
   id<MTLBuffer> malloc_host(size_t size, uint32_t usage);

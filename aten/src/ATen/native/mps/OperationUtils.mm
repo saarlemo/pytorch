@@ -1,7 +1,9 @@
 //  Copyright © 2022 Apple Inc.
 #include <ATen/core/TensorBase.h>
 #include <ATen/native/mps/MetalShaderLibrary.h>
+#include <ATen/native/mps/MetalTexture.h>
 #include <c10/metal/common.h>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -27,6 +29,7 @@
 #include <ATen/ops/scalar_tensor.h>
 #endif
 
+#include <c10/util/ScopeExit.h>
 #include <c10/util/env.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
@@ -791,9 +794,8 @@ std::mutex cache_mutex;
 
 MetalShaderLibrary::~MetalShaderLibrary() {
   for (const auto& it : cplMap) {
-    auto [cpl, func] = it.second;
-    [cpl release];
-    [func release];
+    [it.second.pipeline release];
+    [it.second.function release];
   }
 }
 
@@ -870,10 +872,54 @@ id<MTLLibrary> MetalShaderLibrary::compileLibrary(const std::string& src) {
   return library;
 }
 
-std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getLibraryPipelineState(
-    const std::string& fname,
-    id<MTLLibrary> lib) {
+struct MetalBindings {
+  struct Texture {
+    MTLTextureType type;
+    MTLBindingAccess access;
+    MTLDataType dtype;
+  };
+  std::unordered_map<unsigned, Texture> textures;
+  std::unordered_set<unsigned> writableBuffers;
+  unsigned samplerMask = 0;
+  unsigned requiredSamplerMask = 0;
+
+  explicit MetalBindings(MTLComputePipelineReflection* reflection) {
+    for (id<MTLBinding> arg in reflection.bindings) {
+      if (arg.type == MTLBindingTypeTexture) {
+        id<MTLTextureBinding> tex = (id<MTLTextureBinding>)arg;
+        for (NSUInteger i = 0; i < std::max<NSUInteger>(1, tex.arrayLength); ++i) {
+          textures.emplace(arg.index + i, Texture{tex.textureType, tex.access, tex.textureDataType});
+        }
+      } else if (arg.type == MTLBindingTypeBuffer && arg.access != MTLBindingAccessReadOnly) {
+        writableBuffers.insert(arg.index);
+      }
+    }
+    // MTLBinding exposes arrayLength only for textures. Sampler arrays also occupy consecutive slots.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    for (MTLArgument* arg in reflection.arguments) {
+      if (arg.type != MTLArgumentTypeSampler) {
+        continue;
+      }
+      const auto count = std::max<NSUInteger>(1, arg.arrayLength);
+      TORCH_CHECK_VALUE(arg.index < 16 && count <= 16 - arg.index, "Invalid Metal sampler range");
+      const unsigned mask = ((1u << count) - 1) << arg.index;
+      samplerMask |= mask;
+      if (arg.active) {
+        requiredSamplerMask |= mask;
+      }
+    }
+#pragma clang diagnostic pop
+  }
+};
+
+MetalShaderLibrary::Pipeline MetalShaderLibrary::getLibraryPipelineState(const std::string& fname,
+                                                                         id<MTLLibrary> lib,
+                                                                         bool reflect) {
   auto key = lib ? fmt::format("{}:{}", reinterpret_cast<void*>(lib), fname) : fname;
+  if (reflect) {
+    key = "reflected:" + key;
+  }
   {
     std::lock_guard guard(cache_mutex);
     auto found_cpl = cplMap.find(key);
@@ -888,14 +934,28 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
   NSError* error = nil;
   id<MTLFunction> func = [lib newFunctionWithName:[NSString stringWithUTF8String:fname.c_str()]];
   TORCH_CHECK(func, "Failed to create function state object for: ", fname);
-  auto cpl = [[lib device] newComputePipelineStateWithFunction:func error:&error];
-  TORCH_CHECK(cpl, "Failed to created pipeline state object, error: ", [[error description] UTF8String]);
-
-  std::lock_guard guard(cache_mutex);
-  auto [it, inserted] = cplMap.try_emplace(std::move(key), cpl, func);
-  if (!inserted) {
+  id<MTLComputePipelineState> cpl = nil;
+  auto cleanup = c10::make_scope_exit([&] {
     [cpl release];
     [func release];
+  });
+  TORCH_CHECK_VALUE(!reflect || func.functionConstantsDictionary.count == 0,
+                    "Metal kernel ",
+                    fname,
+                    " requires function constant specialization");
+  MTLComputePipelineReflection* reflection = nil;
+  cpl = reflect ? [[lib device] newComputePipelineStateWithFunction:func
+                                                            options:MTLPipelineOptionBindingInfo
+                                                         reflection:&reflection
+                                                              error:&error]
+                : [[lib device] newComputePipelineStateWithFunction:func error:&error];
+  TORCH_CHECK(cpl, "Failed to create pipeline state object, error: ", [[error description] UTF8String]);
+
+  auto bindings = reflect ? std::make_shared<MetalBindings>(reflection) : nullptr;
+  std::lock_guard guard(cache_mutex);
+  auto [it, inserted] = cplMap.try_emplace(std::move(key), Pipeline{cpl, func, std::move(bindings)});
+  if (inserted) {
+    cleanup.release();
   }
   return it->second;
 }
@@ -937,8 +997,12 @@ std::vector<std::string> MetalShaderLibrary::getFunctionNames() {
 }
 
 std::shared_ptr<MetalKernelFunction> MetalShaderLibrary::getKernelFunction(const std::string& name) {
-  auto [cpl, func] = getLibraryPipelineState(name);
-  return std::make_shared<MetalKernelFunction>(cpl, func);
+  @autoreleasepool {
+    auto state = getLibraryPipelineState(name, nil, /*reflect=*/true);
+    auto kernel = std::make_shared<MetalKernelFunction>(state.pipeline, state.function);
+    kernel->bindings = std::move(state.bindings);
+    return kernel;
+  }
 }
 
 MetalKernelFunction* MetalShaderLibrary::getCachedKernelFunctionPtr(const std::string& name) {
@@ -953,8 +1017,8 @@ MetalKernelFunction* MetalShaderLibrary::getCachedKernelFunctionPtr(const std::s
   // getLibraryPipelineState() takes the lock, so build the kernel before
   // reacquiring it. A racing thread may have cached `name` first, in which case
   // try_emplace keeps the winner and this one is dropped.
-  auto [cpl, func] = getLibraryPipelineState(name);
-  auto kernel = std::make_unique<MetalKernelFunction>(cpl, func);
+  auto state = getLibraryPipelineState(name);
+  auto kernel = std::make_unique<MetalKernelFunction>(state.pipeline, state.function);
   std::lock_guard guard(cache_mutex);
   return kernelCache.try_emplace(name, std::move(kernel)).first->second.get();
 }
@@ -1852,6 +1916,50 @@ void MetalKernelFunction::setArg(unsigned idx, const at::TensorBase& t) {
 void MetalKernelFunction::setArg(unsigned idx, const void* ptr, uint64_t size) {
   TORCH_CHECK(size > 0);
   [encoder setBytes:ptr length:size atIndex:idx];
+}
+
+void MetalKernelFunction::validateSamplers(unsigned mask) const {
+  TORCH_INTERNAL_ASSERT(bindings);
+  const auto extra = mask & ~bindings->samplerMask;
+  const auto missing = bindings->requiredSamplerMask & ~mask;
+  TORCH_CHECK_VALUE(!extra, "No sampler argument at index ", std::countr_zero(extra));
+  TORCH_CHECK_VALUE(!missing, "Missing sampler at index ", std::countr_zero(missing));
+}
+
+bool MetalKernelFunction::writesBuffer(unsigned idx) const {
+  return bindings && bindings->writableBuffers.contains(idx);
+}
+
+bool MetalKernelFunction::validateTexture(unsigned idx, const MetalTexture& texture) const {
+  TORCH_CHECK_VALUE(bindings && bindings->textures.contains(idx), "No texture argument at index ", idx);
+  const auto& arg = bindings->textures.at(idx);
+  const auto resource = texture.texture();
+  TORCH_CHECK_VALUE(resource.textureType == arg.type, "Texture dimension mismatch at index ", idx);
+  TORCH_CHECK_VALUE(arg.dtype == MTLDataTypeFloat || arg.dtype == MTLDataTypeHalf,
+                    "Expected a floating-point texture argument at index ",
+                    idx);
+  const bool writes = arg.access != MTLBindingAccessReadOnly;
+  TORCH_CHECK_VALUE(!writes || texture.isWritable(), "Texture at index ", idx, " requires write usage");
+  TORCH_CHECK_VALUE(arg.access == MTLBindingAccessWriteOnly || (resource.usage & MTLTextureUsageShaderRead),
+                    "Texture at index ",
+                    idx,
+                    " requires read usage");
+  if (arg.access == MTLBindingAccessReadWrite) {
+    const auto tier = resource.device.readWriteTextureSupport;
+    const auto required =
+        resource.pixelFormat == MTLPixelFormatR32Float ? MTLReadWriteTextureTier1 : MTLReadWriteTextureTier2;
+    TORCH_CHECK_VALUE(
+        texture.channels() != 2 && tier >= required, "Unsupported read_write texture format at index ", idx);
+  }
+  return writes;
+}
+
+void MetalKernelFunction::setSampler(unsigned idx, const MetalSampler* sampler) {
+  [encoder setSamplerState:(sampler ? sampler->state() : nil) atIndex:idx];
+}
+
+void MetalKernelFunction::setTexture(unsigned idx, const MetalTexture* texture) {
+  [encoder setTexture:(texture ? texture->texture() : nil) atIndex:idx];
 }
 
 void MetalKernelFunction::setTensorListArg(unsigned idx, c10::ArrayRef<at::Tensor> tensors) {

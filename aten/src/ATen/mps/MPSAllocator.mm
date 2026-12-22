@@ -3,6 +3,7 @@
 #include <ATen/CPUFunctions.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/mps/MPSAllocator.h>
+#include <ATen/mps/MPSTextureAllocator.h>
 #include <c10/core/Allocator.h>
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/Storage.h>
@@ -190,6 +191,7 @@ size_t MPSHeapAllocatorImpl::get_allocation_size(size_t size, uint32_t usage) co
 }
 
 void MPSHeapAllocatorImpl::setHighWatermarkRatio(double ratio) {
+  std::lock_guard lock(m_mutex);
   TORCH_CHECK(ratio >= 0.0 && ratio <= default_high_watermark_upper_bound, "invalid high watermark ratio ", ratio);
   m_max_total_allowed_size =
       (ratio == 0.0) ? std::numeric_limits<size_t>::max() : static_cast<size_t>(ratio * (double)max_device_size());
@@ -418,14 +420,19 @@ bool MPSHeapAllocatorImpl::coalesce_free_blocks(AllocParams& params) {
 }
 
 bool MPSHeapAllocatorImpl::alloc_heap(AllocParams& params) {
-  if (m_max_total_allowed_size != std::numeric_limits<size_t>::max() &&
-      current_allocated_size() + params.size() > m_max_total_allowed_size) {
+  const auto used = current_allocated_size();
+  if (used >= m_max_total_allowed_size || params.size() > m_max_total_allowed_size - used) {
     return false;
   }
   BufferPool& pool = *params.pool;
-  HeapBlock* heap = HeapBlock::createHeapBlock(params, pool.device, pool.usage);
+  HeapBlock* heap = HeapBlock::createHeapBlock(params, pool.device, pool.usage, m_max_total_allowed_size - used);
   if (!heap) {
     return false; // this will cause releasing pool buffers to free up memory
+  }
+  if (current_allocated_size() > m_max_total_allowed_size) {
+    [heap->heap release];
+    delete heap;
+    return false;
   }
   m_total_allocated_memory.increase(heap->total_size);
   pool.heaps.insert(heap);
@@ -667,6 +674,32 @@ void MPSHeapAllocatorImpl::garbage_collect_cached_buffers(AllocParams& params) {
               << ((pool.usage & UsageFlags::SHARED) ? "shared" : "private")
               << " pool (target: " << format_size(target_size) << ", #heaps: " << pool.heaps.size() << ")";
   }
+}
+
+id<MTLTexture> MPSHeapAllocatorImpl::newTexture(MTLTextureDescriptor* descriptor) {
+  const auto required = [m_device heapTextureSizeAndAlignWithDescriptor:descriptor].size;
+  std::lock_guard lock(m_mutex);
+  const auto fits = [&] {
+    return required <= m_max_total_allowed_size && current_allocated_size() <= m_max_total_allowed_size - required;
+  };
+  if (!fits()) {
+    // Cache eviction drops the lock while waiting for other streams.
+    release_cached_buffers();
+  }
+  TORCH_CHECK_WITH(OutOfMemoryError,
+                   fits(),
+                   "MPS backend out of memory allocating a Metal texture (requested ",
+                   format_size(required),
+                   ", max allowed ",
+                   format_size(m_max_total_allowed_size),
+                   ")");
+  id<MTLTexture> texture = [m_device newTextureWithDescriptor:descriptor];
+  if (texture && current_allocated_size() > m_max_total_allowed_size) {
+    [texture release];
+    texture = nil;
+  }
+  TORCH_CHECK_WITH(OutOfMemoryError, texture, "Failed to allocate Metal texture within the MPS memory limit");
+  return texture;
 }
 
 // public interface to MPSAllocator
@@ -1005,6 +1038,10 @@ HeapAllocator::MPSHeapAllocatorImpl& _getAllocImpl() {
   return s_allocatorImpl;
 }
 } // namespace
+
+id<MTLTexture> newTexture(MTLTextureDescriptor* descriptor) {
+  return _getAllocImpl().newTexture(descriptor);
+}
 
 // MPS allocator struct to be registered with Pytorch
 struct TORCH_API MPSAllocator final : public IMPSAllocator {

@@ -112,7 +112,7 @@ def current_allocated_memory() -> int:
 
     .. note::
        The returned size does not include cached allocations in
-       memory pools of MPSAllocator.
+       memory pools of MPSAllocator or standalone Metal textures.
     """
     return torch._C._mps_currentAllocatedMemory()
 
@@ -122,7 +122,7 @@ def driver_allocated_memory() -> int:
 
     .. note::
        The returned size includes cached allocations in MPSAllocator pools
-       as well as allocations from MPS/MPSGraph frameworks.
+       as well as standalone Metal textures and allocations from MPS/MPSGraph frameworks.
     """
     return torch._C._mps_driverAllocatedMemory()
 
@@ -139,7 +139,13 @@ def recommended_max_memory() -> int:
 
 def compile_shader(source: str):
     r"""Compiles compute shader from source and allows one to invoke kernels
-    defined there from the comfort of Python runtime
+    defined there from the comfort of Python runtime.
+
+    Pass a mapping such as ``textures={0: tex}`` to a kernel to bind a texture
+    created by :func:`torch.mps.texture.from_tensor` at ``[[texture(0)]]``.
+    Similarly, pass ``samplers={0: sampler}`` for a :class:`torch.mps.texture.Sampler`.
+    Texture, sampler and positional buffer indices are independent.
+
     Example::
 
         >>> # xdoctest: +REQUIRES(env:TORCH_DOCTEST_MPS)
@@ -253,7 +259,7 @@ def _host_alias_storage(storage: "torch.UntypedStorage") -> "torch.UntypedStorag
     return torch._C._mps_host_alias_storage(storage)
 
 
-from . import profiler
+from . import profiler, texture
 from .event import Event
 from .streams import current_stream, default_stream, set_stream, Stream, stream
 
@@ -278,6 +284,7 @@ __all__ = [
     "set_stream",
     "default_stream",
     "profiler",
+    "texture",
     "recommended_max_memory",
     "is_available",
 ]

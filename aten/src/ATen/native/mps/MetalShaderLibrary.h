@@ -57,6 +57,10 @@ constexpr bool has_size_type_v = has_size_type<T>::value;
 // Returns `gpuAddress` of respective `id<MTLBuffer>` plus storage offset
 void* get_tensor_gpu_address(const at::TensorBase&);
 
+struct MetalBindings;
+class MetalSampler;
+class MetalTexture;
+
 class MetalKernelFunction {
  public:
   MetalKernelFunction(MTLComputePipelineState_t cps_, MTLFunction_t f_);
@@ -72,6 +76,11 @@ class MetalKernelFunction {
   void setArg(unsigned idx, const at::TensorBase& t);
   void setArg(unsigned idx, const void* ptr, uint64_t size);
   void setTensorListArg(unsigned idx, c10::ArrayRef<at::Tensor> tensors);
+  bool validateTexture(unsigned idx, const MetalTexture& texture) const;
+  bool writesBuffer(unsigned idx) const;
+  void validateSamplers(unsigned mask) const;
+  void setSampler(unsigned idx, const MetalSampler* sampler);
+  void setTexture(unsigned idx, const MetalTexture* texture);
   void setErrorBufferIndex(unsigned idx);
   template <
       typename T,
@@ -100,6 +109,8 @@ class MetalKernelFunction {
       c10::OptionalArrayRef<uint64_t> groupSize = std::nullopt);
 
  private:
+  friend class MetalShaderLibrary;
+  std::shared_ptr<const MetalBindings> bindings;
   MTLComputePipelineState_t cps;
   MTLFunction_t func;
   MTLComputeCommandEncoder_t encoder = nullptr;
@@ -129,20 +140,20 @@ class MetalShaderLibrary {
   MetalKernelFunction* getCachedKernelFunctionPtr(const std::string& name);
   inline MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname) {
-    return getLibraryPipelineState(fname).first;
+    return getLibraryPipelineState(fname).pipeline;
   }
   MTLComputePipelineState_t getPipelineStateForFunc(
       const std::string& fname,
       const std::initializer_list<std::string>& params) {
-    return getLibraryPipelineState(fname, getLibrary(params)).first;
+    return getLibraryPipelineState(fname, getLibrary(params)).pipeline;
   }
   inline MTLFunction_t getMTLFunction(const std::string& fname) {
-    return getLibraryPipelineState(fname).second;
+    return getLibraryPipelineState(fname).function;
   }
   MTLFunction_t getMTLFunction(
       const std::string& fname,
       const std::initializer_list<std::string>& params) {
-    return getLibraryPipelineState(fname, getLibrary(params)).second;
+    return getLibraryPipelineState(fname, getLibrary(params)).function;
   }
   static MetalShaderLibrary& getBundledLibrary();
   // Returns whether the library exposes a kernel under the given host_name.
@@ -232,18 +243,21 @@ class MetalShaderLibrary {
   MTLLibrary_t library = nullptr;
 
  private:
-  std::pair<MTLComputePipelineState_t, MTLFunction_t> getLibraryPipelineState(
+  struct Pipeline {
+    MTLComputePipelineState_t pipeline;
+    MTLFunction_t function;
+    std::shared_ptr<const MetalBindings> bindings;
+  };
+  Pipeline getLibraryPipelineState(
       const std::string& fname,
-      MTLLibrary_t lib = nullptr);
+      MTLLibrary_t lib = nullptr,
+      bool reflect = false);
   MTLLibrary_t compileLibrary(const std::string& src);
   std::string shaderSource;
   unsigned nparams;
   MTLCompileOptions* compile_options;
   std::unordered_map<std::string, MTLLibrary_t> libMap;
-  std::unordered_map<
-      std::string,
-      std::pair<MTLComputePipelineState_t, MTLFunction_t>>
-      cplMap;
+  std::unordered_map<std::string, Pipeline> cplMap;
   // Cache for kernel functions returned by getCachedKernelFunctionPtr
   std::unordered_map<std::string, std::unique_ptr<MetalKernelFunction>>
       kernelCache;

@@ -10981,6 +10981,22 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
         with self.assertRaisesRegex(RuntimeError, "Expected Tensor with single nonzero value, but got zero"):
             torch._assert_async(torch.tensor(0 + 0j))
 
+    @unittest.skipIf(torch.backends.mps.is_built(), "Requires a build without MPS")
+    def test_mps_texture_not_built(self):
+        from torch.mps import texture
+
+        source = torch.empty(2, 2, device="cpu")
+        with self.assertRaisesRegex(RuntimeError, "MPS is not available"):
+            texture.empty(source.shape)
+        with self.assertRaisesRegex(RuntimeError, "MPS is not available"):
+            texture.empty_like(source)
+        with self.assertRaisesRegex(RuntimeError, "MPS is not available"):
+            texture.from_tensor(source)
+        with self.assertRaisesRegex(RuntimeError, "MPS is not available"):
+            texture.view(source)
+        with self.assertRaisesRegex(RuntimeError, "MPS is not available"):
+            texture.Sampler()
+
     # NB: we must not be built with CUDA; if we are built with CUDA but no CUDA
     # is available, we get a different error.
     @unittest.skipIf(torch.backends.cuda.is_built() or IS_SANDCASTLE, "CUDA is built, can't test CUDA not built error")

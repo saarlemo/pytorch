@@ -16024,6 +16024,684 @@ class TestCommon(TestCase):
             cpu_tensor = ones("cpu")
             self.assertEqual(mps_tensor.cpu(), cpu_tensor)
 
+class TestMPSTexture(TestCase):
+    def test_texture_shader_compatibility(self, device):
+        # A Metal validation failure aborts the process before Python can catch it.
+        script = '''
+import torch
+from torch.mps import texture
+lib = torch.mps.compile_shader("""
+#include <metal_stdlib>
+using namespace metal;
+constant float scale [[function_constant(0)]];
+kernel void unspecialized(device float* out [[buffer(0)]]) {
+    out[0] = scale;
+}
+kernel void put(texture2d<float, access::write> t [[texture(0)]]) {
+    t.write(float4(3), uint2(0));
+}
+kernel void fetch(device float* out [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, filter::nearest);
+    out[0] = t.sample(s, float2(0.5f)).x;
+}
+kernel void change(texture2d<float, access::read_write> t [[texture(0)]]) {
+    t.write(t.read(uint2(0)) + 1.0f, uint2(0));
+}
+kernel void pair_sample(device float* out [[buffer(0)]], texture2d<float> t [[texture(0)]],
+                        array<sampler, 2> s [[sampler(2)]]) {
+    out[0] = t.sample(s[0], float2(0.5f)).x + t.sample(s[1], float2(0.5f)).x;
+}
+kernel void sampled(device float* out [[buffer(0)]], texture2d<float> t [[texture(0)]],
+                    sampler s [[sampler(2)]]) {
+    out[0] = t.sample(s, float2(0.5f)).x;
+}
+""")
+try:
+    lib.unspecialized
+except ValueError as exc:
+    if "function constant" not in str(exc):
+        raise
+else:
+    raise AssertionError("Expected unspecialized Metal kernel to be rejected")
+out = torch.zeros(1, device="mps")
+usage = ("read", "write")
+for kernel, args, tex, message in (
+    (lib.put, (), texture.empty((1, 1)), "write usage"),
+    (lib.put, (), texture.view(torch.zeros((2, 128), device="mps")), "write usage"),
+    (lib.fetch, (out,), texture.empty((1, 1), usage=("write",)), "read usage"),
+    (lib.fetch, (out,), texture.empty((2, 2, 2)), "dimension"),
+    (lib.change, (), texture.empty((1, 1, 2), channels=2, usage=usage), "read_write"),
+):
+    try:
+        kernel(*args, textures={0: tex}, threads=1)
+    except ValueError as exc:
+        if message not in str(exc):
+            raise
+    else:
+        raise AssertionError(f"Missing validation for {message}")
+valid = texture.empty((1, 1), usage=usage)
+lib.put(textures={0: valid}, threads=1)
+lib.fetch(out, textures={0: valid})
+torch.testing.assert_close(out.cpu(), torch.tensor([3.0]))
+sampler = texture.Sampler()
+for samplers in ({}, {1: sampler}, {2: sampler, 3: sampler}):
+    try:
+        lib.sampled(out, textures={0: valid}, samplers=samplers)
+    except ValueError as exc:
+        if "sampler" not in str(exc):
+            raise
+    else:
+        raise AssertionError(f"Missing validation for samplers {samplers}")
+lib.sampled(out, textures={0: valid}, samplers={2: sampler})
+torch.testing.assert_close(out.cpu(), torch.tensor([3.0]))
+try:
+    lib.pair_sample(out, textures={0: valid}, samplers={2: sampler})
+except ValueError as exc:
+    if "sampler at index 3" not in str(exc):
+        raise
+else:
+    raise AssertionError("Missing validation for an incomplete sampler array")
+lib.pair_sample(out, textures={0: valid}, samplers={2: sampler, 3: sampler})
+torch.testing.assert_close(out.cpu(), torch.tensor([6.0]))
+'''
+        subprocess.check_call([sys.executable, "-c", script], env={**os.environ, "MTL_DEBUG_LAYER": "1"})
+
+    @parametrize("case", ["grad", "shape", "dtype", "layout", "inference"])
+    def test_texture_rejected_copy(self, device, case):
+        tex = torch.mps.texture.from_tensor(torch.ones((2, 2), device=device))
+        with torch.inference_mode(case == "inference"):
+            dst = torch.zeros((2, 2), device=device)
+        if case == "grad":
+            dst.requires_grad_()
+        elif case == "shape":
+            dst = dst.flatten()
+        elif case == "dtype":
+            dst = dst.half()
+        elif case == "layout":
+            dst = dst.t()
+        expected = dst.detach().clone()
+        if case != "inference":
+            version = dst._version
+        messages = {"grad": "gradients", "shape": "shapes", "dtype": "dtypes",
+                    "layout": "contiguous", "inference": "InferenceMode"}
+        with self.assertRaisesRegex(RuntimeError, messages[case]):
+            tex.copy_to_(dst)
+        self.assertEqual(dst, expected)
+        if case == "inference":
+            with torch.inference_mode():
+                tex.copy_to_(dst)
+            self.assertEqual(dst, torch.ones_like(dst))
+        else:
+            self.assertEqual(dst._version, version)
+
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("channels", [2, 4])
+    @parametrize("spatial", [(3, 5), (2, 3, 5)])
+    def test_texture_channels(self, device, dtype, channels, spatial):
+        shape = (*spatial, channels)
+        source = torch.arange(math.prod(shape), device=device, dtype=dtype).view(shape)
+        tex = torch.mps.texture.from_tensor(source, channels=channels)
+        self.assertEqual(tex.channels, channels)
+        self.assertEqual(tex.shape, shape)
+        self.assertEqual(tex.nbytes, source.nbytes)
+        self.assertEqual(tex.to_tensor(), source)
+        dst = torch.mps.texture.empty_like(source, channels=channels)
+        dst.copy_(source + 1)
+        self.assertEqual(dst.to_tensor(), source + 1)
+
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("channels", [2, 4])
+    def test_texture_channel_view(self, device, dtype, channels):
+        source = torch.zeros((4, 128, channels), device=device, dtype=dtype)
+        tex = torch.mps.texture.view(source[:, :64], channels=channels)
+        source.copy_(torch.arange(channels, device=device, dtype=dtype))
+        self.assertEqual(tex.to_tensor(), source[:, :64])
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void fetch(device float4* out [[buffer(0)]],
+                              texture2d<float, access::read> tex [[texture(0)]]) {
+              out[0] = tex.read(uint2(1, 1));
+            }
+        """)
+        out = torch.empty(4, device=device)
+        lib.fetch(out, threads=1, textures={0: tex})
+        self.assertEqual(out[:channels], source[1, 1].float())
+
+    def test_texture_channel_validation(self, device):
+        with self.assertRaisesRegex(ValueError, "channels"):
+            torch.mps.texture.empty((2, 2, 3), channels=3)
+        with self.assertRaisesRegex(ValueError, "last dimension"):
+            torch.mps.texture.empty((2, 2, 4), channels=2)
+        source = torch.ones((4, 128, 2), device=device)
+        self.assertEqual(torch.mps.texture.from_tensor(source).channels, 1)
+        with self.assertRaisesRegex(RuntimeError, "contiguous channels"):
+            torch.mps.texture.view(source.transpose(0, 2), channels=4)
+        with self.assertRaisesRegex(RuntimeError, "pixel-aligned"):
+            torch.mps.texture.from_tensor(source.flatten()[1:9].view(2, 2, 2), channels=2)
+
+
+    def test_texture_binding_lifetime(self, device):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void bound(device float* out [[buffer(0)]], texture2d<float, access::read> tex [[texture(3)]]) {
+              out[0] = is_null_texture(tex) ? -1.0f : tex.read(uint2(0)).x;
+            }
+        """)
+        tex = torch.mps.texture.from_tensor(torch.ones((2, 2), device=device))
+        out = torch.empty(3, device=device)
+        lib.bound(out, textures={3: tex}, threads=1)
+        lib.bound(out[1:], threads=1)
+        with self.assertRaisesRegex(ValueError, "Threadgroup size exceeds"):
+            lib.bound(out, textures={3: tex}, threads=1, group_size=65536)
+        lib.bound(out[2:], threads=1)
+        self.assertEqual(out.cpu(), torch.tensor([1.0, -1.0, -1.0]))
+        with self.assertRaisesRegex(ValueError, "texture index"):
+            lib.bound(out, textures={128: tex})
+        with self.assertRaises(TypeError):
+            lib.bound(out, textures={-1: tex})
+        with self.assertRaises(TypeError):
+            lib.bound(out, textures={3: torch.mps.texture.Sampler()})
+        with self.assertRaises(TypeError):
+            lib.bound(out, samplers={0: tex})
+
+
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("shape", [(3, 5), (2, 3, 5)])
+    def test_texture_packed_transfer(self, device, dtype, shape):
+        count = math.prod(shape)
+        source = torch.arange(count + 1, device=device, dtype=dtype)[1:].view(shape)
+        target = torch.full((count + 4,), -1, device=device, dtype=dtype)
+        tex = torch.mps.texture.from_tensor(source)
+        tex.copy_to_(target[3:-1].view(shape))
+        target.add_(1)
+        expected = torch.zeros_like(target)
+        expected[3:-1] = torch.arange(2, count + 2, device=device, dtype=dtype)
+        self.assertEqual(target, expected)
+        strided = torch.empty((*shape, 2), device=device, dtype=dtype)[..., 0]
+        with self.assertRaisesRegex(RuntimeError, "contiguous"):
+            tex.copy_(strided)
+        with self.assertRaisesRegex(RuntimeError, "contiguous"):
+            tex.copy_to_(strided)
+
+
+    @parametrize("usage", [("read",), ("write",), ("read", "write")])
+    def test_texture_usage(self, device, usage):
+        source = torch.ones((3, 128), device=device)
+        tex = torch.mps.texture.empty_like(source, usage=usage)
+        self.assertIsInstance(tex, torch.mps.texture.Texture)
+        self.assertEqual(tex.usage, usage)
+        self.assertEqual(tex.nbytes, source.nbytes)
+        self.assertEqual(tex.device, source.device)
+        self.assertFalse(tex.is_view)
+        self.assertEqual(torch.mps.texture.from_tensor(source).usage, ("read",))
+        self.assertEqual(torch.mps.texture.view(source).usage, ("read",))
+        with self.assertRaises(AttributeError):
+            tex.usage = ("read",)
+
+    @parametrize("shape", [(0, 1), (-1, 4), (1, 16385), (2049, 1, 1), (1, 1, 1, 1)])
+    def test_texture_invalid_shape(self, device, shape):
+        with self.assertRaisesRegex(RuntimeError, "nonempty|limit|2D or 3D"):
+            torch.mps.texture.empty(shape)
+
+    @parametrize("usage", [(), ("sample",), ("read", "invalid")])
+    def test_texture_invalid_usage(self, device, usage):
+        with self.assertRaisesRegex(ValueError, "usage"):
+            torch.mps.texture.empty((2, 2), usage=usage)
+
+    def test_texture_temporary_lifetime(self, device):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void fetch(device float* out [[buffer(0)]],
+                              texture2d<float> tex [[texture(0)]],
+                              sampler s [[sampler(0)]]) {
+              out[0] = tex.sample(s, float2(0.5f)).x;
+            }
+        """)
+        source = torch.zeros((4, 128), device=device)
+        out = torch.empty(32, device=device)
+        for i in range(out.numel()):
+            source.fill_(i)
+            lib.fetch(out[i:i + 1], textures={0: torch.mps.texture.from_tensor(source)},
+                      samplers={0: torch.mps.texture.Sampler()})
+        self.assertEqual(out, torch.arange(out.numel(), device=device, dtype=out.dtype))
+
+
+    def test_texture_memory_limit(self, device):
+        # Isolate the process-wide memory fraction from the rest of the suite.
+        script = """
+import torch
+
+mps = torch.mps
+source = torch.ones((1024, 1024), device="mps")
+invalid_sources = (
+    (torch.ones((8, 8)), 1, "MPS tensor"),
+    (source.t(), 1, "contiguous"),
+    (torch._neg_view(source), 1, "negation"),
+    (source.flatten()[1:9].view(2, 2, 2), 2, "pixel-aligned"),
+)
+mps.synchronize()
+mps.empty_cache()
+before = mps.current_allocated_memory()
+mps.set_per_process_memory_fraction(1e-10)
+view = mps.texture.view(source)
+for invalid, channels, message in invalid_sources:
+    try:
+        mps.texture.from_tensor(invalid, channels=channels)
+    except RuntimeError as error:
+        if message not in str(error):
+            raise
+    else:
+        raise AssertionError(f"Expected validation error containing {message}")
+for allocate in (mps.texture.empty_like, mps.texture.from_tensor):
+    try:
+        allocate(source)
+    except torch.OutOfMemoryError:
+        continue
+    raise AssertionError("Texture allocation exceeded the MPS memory limit")
+mps.set_per_process_memory_fraction(0.0)
+owned = mps.texture.from_tensor(source)
+mps.synchronize()
+if mps.current_allocated_memory() != before:
+    raise AssertionError("Texture storage was charged as tensor memory")
+torch.testing.assert_close(owned.to_tensor(), source)
+"""
+        subprocess.check_call([sys.executable, "-c", script])
+
+
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("shape", [(1, 4, 8), (3, 5, 7)])
+    @parametrize("padding", ["zeros", "border"])
+    def test_texture_grid_sample(self, device, dtype, shape, padding):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void interpolate(device float* out [[buffer(0)]],
+                                    device const float4* points [[buffer(1)]],
+                                    texture3d<float> volume [[texture(0)]],
+                                    sampler s [[sampler(0)]],
+                                    uint i [[thread_position_in_grid]]) {
+              out[i] = volume.sample(s, points[i].xyz).x;
+            }
+        """)
+        generator = torch.Generator().manual_seed(123)
+        volume = torch.rand(shape, generator=generator).to(dtype)
+        points = torch.rand((4096, 4), generator=generator) * 1.5 - 0.25
+        size = torch.tensor(shape[::-1])
+        points[0, :3] = 0.5 / size
+        points[1, :3] = 1 - 0.5 / size
+        points[2, :3] = 0
+        points[3, :3] = 1
+        points[4, :3] = 0.5
+        grid = (points[:, :3] * 2 - 1).view(1, 1, 1, -1, 3)
+        expected = F.grid_sample(volume.float()[None, None], grid, padding_mode=padding, align_corners=False)
+        mode = "clamp_to_zero" if padding == "zeros" else "clamp_to_edge"
+        sampler = torch.mps.texture.Sampler(filter="linear", address_mode=mode)
+        tex = torch.mps.texture.from_tensor(volume.to(device))
+        out = torch.empty(len(points), device=device)
+        lib.interpolate(out, points.to(device), textures={0: tex}, samplers={0: sampler})
+        actual = out.cpu()
+        # Hardware filtering rounds fractional weights. Check exact centers separately.
+        self.assertEqual(actual[:2], expected.flatten()[:2], atol=0.0005, rtol=0)
+        self.assertEqual(actual, expected.flatten(), atol=0.0065, rtol=0)
+
+    @dtypes(torch.float16, torch.float32)
+    def test_texture_view(self, device, dtype):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void fetch(device float* out [[buffer(0)]],
+                              texture2d<float, access::read> tex [[texture(0)]],
+                              uint2 pos [[thread_position_in_grid]]) {
+              out[pos.y * tex.get_width() + pos.x] = tex.read(pos).x;
+            }
+        """)
+        base = torch.zeros((5, 256), device=device, dtype=dtype)
+        source = base[1:, :128]
+        view = torch.mps.texture.view(source)
+        self.assertTrue(view.is_view)
+        self.assertFalse(torch.mps.texture.from_tensor(base).is_view)
+        self.assertEqual(view.device, source.device)
+        self.assertEqual(view.nbytes, source.nbytes)
+        source.copy_(torch.arange(512, device=device, dtype=dtype).view_as(source))
+        out = torch.empty(source.shape, device=device)
+        lib.fetch(out, textures={0: view}, threads=(128, 4))
+        self.assertEqual(out, source.float())
+        base.add_(1)
+        expected = source.clone()
+        del source, base
+        self.assertEqual(view.to_tensor(), expected)
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            view.copy_(expected)
+
+    def test_texture_view_invalid(self, device):
+        base = torch.zeros((4, 256), device=device)
+        with self.assertRaisesRegex(RuntimeError, "2D"):
+            torch.mps.texture.view(base.unsqueeze(0))
+        with self.assertRaisesRegex(RuntimeError, "column stride"):
+            torch.mps.texture.view(base.t())
+        with self.assertRaisesRegex(RuntimeError, "aligned"):
+            torch.mps.texture.view(base[:2, 1:129])
+        view = torch.mps.texture.view(base)
+        with self.assertRaisesRegex(RuntimeError, "alias"):
+            view.copy_to_(base)
+        base.resize_(1024, 1024)
+        with self.assertRaisesRegex(RuntimeError, "reallocated"):
+            view.to_tensor()
+
+
+    @parametrize("normalized", [True, False])
+    def test_sampler_addressing(self, device, normalized):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void fetch(device float* out [[buffer(0)]],
+                              constant float2& pos [[buffer(1)]],
+                              texture2d<float> tex [[texture(2)]],
+                              sampler s [[sampler(1)]]) {
+              out[0] = tex.sample(s, pos).x;
+            }
+        """)
+        mode = "repeat" if normalized else "clamp_to_edge"
+        sampler = torch.mps.texture.Sampler(
+            address_mode=(mode, "clamp_to_zero"), normalized_coordinates=normalized
+        )
+        source = torch.arange(1, 5, device=device, dtype=torch.float32).view(2, 2)
+        out = torch.empty(1, device=device)
+        first = torch.mps.texture.from_tensor(source)
+        second = torch.mps.texture.from_tensor(source + 1)
+        lib.fetch(out, [1.25, 0.25], textures={2: first}, samplers={1: sampler})
+        self.assertEqual(out.item(), 1.0 if normalized else 2.0)
+        lib.fetch(out, [0.25, -1.0], textures={2: second}, samplers={1: sampler})
+        self.assertEqual(out.item(), 0.0)
+
+    def test_runtime_sampler(self, device):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void interpolate(device float* out [[buffer(0)]],
+                                    texture3d<float> volume [[texture(0)]],
+                                    sampler s [[sampler(0)]]) {
+              out[0] = volume.sample(s, float3(0.375)).x;
+            }
+        """)
+        source = torch.arange(8, device=device, dtype=torch.float32).view(2, 2, 2)
+        tex = torch.mps.texture.from_tensor(source)
+        out = torch.empty(1, device=device)
+        nearest = torch.mps.texture.Sampler()
+        linear = torch.mps.texture.Sampler(filter="linear", address_mode="clamp_to_zero")
+        lib.interpolate(out, textures={0: tex}, samplers={0: nearest})
+        self.assertEqual(out.item(), 0.0)
+        lib.interpolate(out, textures={0: tex}, samplers={0: linear})
+        self.assertEqual(out.item(), 1.75)
+        with self.assertRaisesRegex(ValueError, "normalized"):
+            torch.mps.texture.Sampler(address_mode="repeat", normalized_coordinates=False)
+        with self.assertRaisesRegex(ValueError, "sampler index"):
+            lib.interpolate(out, textures={0: tex}, samplers={16: linear})
+
+
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("shape", [(3, 4), (2, 3, 4)])
+    def test_texture_allocation_and_copy(self, device, dtype, shape):
+        source = torch.arange(math.prod(shape), device=device, dtype=dtype).view(shape)
+        tex = torch.mps.texture.empty_like(source, usage=("read", "write"))
+        self.assertEqual(tex.shape, source.shape)
+        self.assertEqual(tex.dtype, dtype)
+        self.assertIs(tex.copy_(source), tex)
+        self.assertEqual(tex.to_tensor(), source)
+        destination = torch.empty(source.numel() + 4, device=device, dtype=dtype)[4:].view_as(source)
+        version = destination._version
+        tex.copy_to_(destination)
+        self.assertEqual(destination._version, version + 1)
+        self.assertEqual(destination, source)
+        tex.copy_(source + 1)
+        self.assertEqual(tex.to_tensor(), source + 1)
+        with self.assertRaisesRegex(RuntimeError, "shapes must match"):
+            tex.copy_(source.flatten())
+        with self.assertRaisesRegex(RuntimeError, "dtypes must match"):
+            tex.copy_to_(source.int())
+
+    @dtypes(torch.float16, torch.float32)
+    @parametrize("channels", [2, 4])
+    def test_texture_multichannel_volume(self, device, dtype, channels):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void fill_volume(device const float4* data [[buffer(0)]],
+                                    texture3d<float, access::write> dst [[texture(0)]],
+                                    uint3 p [[thread_position_in_grid]]) {
+              dst.write(data[(p.z * 3 + p.y) * 4 + p.x], p);
+            }
+            kernel void sample_volume(device float4* out [[buffer(0)]],
+                                      device const float4* points [[buffer(1)]],
+                                      texture3d<float> src [[texture(0)]],
+                                      uint i [[thread_position_in_grid]]) {
+              constexpr sampler s(coord::normalized, address::clamp_to_zero, filter::linear);
+              out[i] = src.sample(s, points[i].xyz);
+            }
+        """)
+        data = torch.arange(96, dtype=torch.float32).view(2, 3, 4, 4) / 128
+        volume = data[..., :channels]
+        tex = torch.mps.texture.empty(volume.shape, dtype=dtype, channels=channels, usage=("read", "write"))
+        lib.fill_volume(data.to(device), textures={0: tex}, threads=(4, 3, 2))
+        self.assertEqual(tex.to_tensor().cpu(), volume.to(dtype))
+        points = torch.tensor([
+            [0.125, 0.5, 0.25, 0], [0.875, 0.5, 0.75, 0], [0.4, 0.3, 0.6, 0],
+            [0, 0, 0, 0], [1, 1, 1, 0], [-0.25, 0.5, 0.5, 0], [0.5, 0.5, 1.125, 0],
+        ], dtype=torch.float32)
+        out = torch.empty_like(points, device=device)
+        lib.sample_volume(out, points.to(device), textures={0: tex}, threads=len(points))
+        grid = (points[:, :3] * 2 - 1).view(1, 1, 1, -1, 3)
+        expected = F.grid_sample(volume.movedim(-1, 0)[None], grid, align_corners=False)
+        self.assertEqual(out.cpu()[:, :channels], expected[0, :, 0, 0].T, atol=0.0065, rtol=0)
+
+    @dtypes(torch.float16, torch.float32)
+    def test_texture_ping_pong(self, device, dtype):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void update_volume(texture3d<float, access::read> src [[texture(0)]],
+                                      texture3d<float, access::write> dst [[texture(2)]],
+                                      uint3 pos [[thread_position_in_grid]]) {
+              dst.write(src.read(pos) + 1.0f, pos);
+            }
+            kernel void sample_center(device float* out [[buffer(0)]],
+                                      texture3d<float> tex [[texture(0)]]) {
+              constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+              out[0] = tex.sample(s, float3(0.5f)).x;
+            }
+        """)
+        source = torch.arange(24, device=device, dtype=dtype).view(2, 3, 4)
+        usage = ("read", "write")
+        src = torch.mps.texture.from_tensor(source, usage=usage)
+        dst = torch.mps.texture.empty_like(source, usage=usage)
+        with self.assertRaisesRegex(ValueError, "multiple slots"):
+            lib.update_volume(textures={0: src, 2: src}, threads=(4, 3, 2))
+        out = torch.empty(1, device=device)
+        for _ in range(100):
+            lib.update_volume(textures={0: src, 2: dst}, threads=(4, 3, 2))
+            src, dst = dst, src
+        lib.sample_center(out, textures={0: src})
+        self.assertEqual(out.item(), 111.5)
+        self.assertEqual(src.to_tensor(), source + 100)
+
+    def test_texture_view_buffer_alias(self, device):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void fetch(device float* out [[buffer(0)]],
+                              device const float* input [[buffer(1)]],
+                              constant uint& count [[buffer(2)]],
+                              texture2d<float, access::read> tex [[texture(0)]]) {
+              if (count) out[0] = input[0] + tex.read(uint2(1, 0)).x;
+            }
+        """)
+        source = torch.arange(4 * 256, device=device, dtype=torch.float32).view(4, 256)
+        view = torch.mps.texture.view(source[1:3, :128])
+        with self.assertRaisesRegex(ValueError, "overlaps writable buffer"):
+            lib.fetch(source[2, 1:2], source, 1, textures={0: view}, threads=1)
+        lib.fetch(source[2, 1:1], source, 0, textures={0: view}, threads=1)
+        # Both the prefix and the padding between rows are outside the view.
+        lib.fetch(source[0, :1], source[1], 1, textures={0: view}, threads=1)
+        lib.fetch(source[1, 128:129], source[1], 1, textures={0: view}, threads=1)
+        self.assertEqual(source[0, 0].item(), 513.0)
+        self.assertEqual(source[1, 128].item(), 513.0)
+
+    @parametrize("shader", [True, False])
+    def test_texture_view_stream_reuse(self, device, shader):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void read_view(device float* out [[buffer(0)]],
+                                  texture2d<float, access::read> src [[texture(0)]],
+                                  uint2 p [[thread_position_in_grid]]) {
+              out[p.y * src.get_width() + p.x] = src.read(p).x;
+            }
+        """)
+        producer = torch.mps.current_stream()
+        consumer = torch.mps.Stream()
+        torch.mps.empty_cache()
+        shape = (1024, 1024)
+        source = torch.full(shape, 3.0, device=device)
+        view = torch.mps.texture.view(source)
+        producer.synchronize()
+        with torch.mps.stream(consumer):
+            if shader:
+                out = torch.empty_like(source)
+                lib.read_view(out, textures={0: view}, threads=shape)
+            else:
+                out = view.to_tensor()
+        # Force reuse on the producer before committing the consumer's reads.
+        del source, view
+        filler = torch.full(shape, 5.0, device=device)
+        producer.synchronize()
+        consumer.synchronize()
+        self.assertEqual(out.cpu(), torch.full(shape, 3.0))
+        self.assertEqual(filler.cpu(), torch.full(shape, 5.0))
+
+    @parametrize("use_view", [True, False])
+    def test_texture_streams(self, device, use_view):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void update(texture2d<float> src [[texture(0)]],
+                               texture2d<float, access::write> dst [[texture(1)]],
+                               uint2 p [[thread_position_in_grid]]) {
+              constexpr sampler s(coord::pixel, filter::nearest, address::clamp_to_edge);
+              dst.write(src.sample(s, float2(p) + 0.5f) + 2.0f, p);
+            }
+        """)
+        producer = torch.mps.current_stream()
+        consumer = torch.mps.Stream()
+        source = torch.full((32, 128), 5.0, device=device)
+        src = torch.mps.texture.view(source) if use_view else torch.mps.texture.from_tensor(source)
+        ready = producer.record_event()
+        with torch.mps.stream(consumer):
+            consumer.wait_event(ready)
+            dst = torch.mps.texture.empty_like(source, usage=("write",))
+            lib.update(textures={0: src, 1: dst}, threads=(128, 32))
+            del src, source
+            done = consumer.record_event()
+        producer.wait_event(done)
+        result = dst.to_tensor()
+        del dst
+        self.assertEqual(result.cpu(), torch.full((32, 128), 7.0))
+
+    @parametrize("usage", [("read",), ("read", "write")])
+    def test_texture_read_only_alias(self, device, usage):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void sum_pair(device float* out [[buffer(0)]],
+                                 texture2d<float, access::read> a [[texture(0)]],
+                                 texture2d<float, access::read> b [[texture(1)]]) {
+              out[0] = a.read(uint2(0, 0)).x + b.read(uint2(1, 0)).x;
+            }
+        """)
+        source = torch.arange(4, device=device, dtype=torch.float32).view(2, 2)
+        tex = torch.mps.texture.from_tensor(source, usage=usage)
+        out = torch.empty(1, device=device)
+        lib.sum_pair(out, textures={0: tex, 1: tex})
+        self.assertEqual(out.item(), 1.0)
+
+    @dtypes(torch.float16, torch.float32)
+    def test_texture_shader_write(self, device, dtype):
+        tex = torch.mps.texture.empty((2, 2), dtype=dtype, usage=("read", "write"))
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void write_texture(texture2d<float, access::write> tex [[texture(0)]],
+                                      uint2 pos [[thread_position_in_grid]]) {
+              tex.write(float4(float(pos.x + 2 * pos.y)), pos);
+            }
+            kernel void sample_texture(device float* out [[buffer(0)]],
+                                       texture2d<float, access::sample> tex [[texture(0)]],
+                                       uint idx [[thread_position_in_grid]]) {
+              constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+              out[idx] = tex.sample(s, float2(0.5, 0.5)).x;
+            }
+        """)
+        lib.write_texture(textures={0: tex}, threads=(2, 2))
+        out = torch.empty(1, device=device)
+        lib.sample_texture(out, textures={0: tex}, threads=(1,))
+        self.assertEqual(out, torch.tensor([1.5], device=device))
+        self.assertEqual(tex.to_tensor(), torch.arange(4, device=device, dtype=dtype).view(2, 2))
+
+    @dtypes(torch.float16, torch.float32)
+    def test_texture_from_tensor(self, device, dtype):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void read_texture(device float* out [[buffer(0)]],
+                                     texture2d<float, access::sample> tex [[texture(0)]],
+                                     uint idx [[thread_position_in_grid]]) {
+              constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+              out[idx] = tex.sample(s, float2(0.5, 0.5)).x;
+            }
+        """)
+        base = torch.arange(8, device=device, dtype=dtype)
+        source = base[4:].view(2, 2)
+        tex = torch.mps.texture.from_tensor(source)
+        source.zero_()
+        out = torch.empty(1, device=device)
+        lib.read_texture(out, textures={0: tex}, threads=(1,))
+        self.assertEqual(out, torch.tensor([5.5], device=device))
+
+    @dtypes(torch.float16, torch.float32)
+    def test_texture_from_tensor_3d(self, device, dtype):
+        lib = torch.mps.compile_shader("""
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void sample_volume(device float* out [[buffer(0)]],
+                                      texture3d<float> tex [[texture(1)]],
+                                      uint idx [[thread_position_in_grid]]) {
+              constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+              out[idx] = tex.sample(s, float3(0.25, 0.5, 0.5)).x;
+            }
+        """)
+        source = torch.arange(24, device=device, dtype=dtype).view(2, 3, 4)
+        tex = torch.mps.texture.from_tensor(source)
+        out = torch.empty(1, device=device)
+        lib.sample_volume(out, textures={1: tex})
+        del tex
+        self.assertEqual(out, torch.tensor([10.5], device=device))
+
+    @parametrize("case", ["cpu", "rank", "dtype", "stride", "empty"])
+    def test_texture_invalid_source(self, device, case):
+        sources = {
+            "cpu": (torch.zeros(2, 2, device="cpu"), "MPS tensor"),
+            "rank": (torch.zeros(2, device=device), "2D or 3D"),
+            "dtype": (torch.zeros(2, 2, device=device, dtype=torch.int32), "float32 or float16"),
+            "stride": (torch.zeros(2, 2, device=device).t(), "contiguous"),
+            "empty": (torch.empty(0, 2, device=device), "nonempty"),
+        }
+        source, message = sources[case]
+        with self.assertRaisesRegex(RuntimeError, message):
+            torch.mps.texture.from_tensor(source)
+
+
 class TestMetalLibrary(TestCaseMPS):
     def test_metal_arange(self):
         x = torch.zeros(12, device="mps", dtype=torch.half)
@@ -16465,6 +17143,7 @@ class TestMetalLibrary(TestCaseMPS):
 # case right now. We can probably use `allow_mps` introduced in https://github.com/pytorch/pytorch/pull/87342
 # to achieve this.
 instantiate_device_type_tests(TestConsistency, globals(), allow_mps=True, only_for="mps")
+instantiate_device_type_tests(TestMPSTexture, globals(), allow_mps=True, only_for="mps")
 instantiate_device_type_tests(TestErrorInputs, globals(), allow_mps=True, only_for="mps")
 instantiate_device_type_tests(TestCommon, globals(), allow_mps=True, only_for="mps")
 instantiate_device_type_tests(TestLinalgMPS, globals(), allow_mps=True, only_for="mps")
